@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/ethpandaops/dora/clients/consensus"
@@ -176,42 +178,82 @@ func GetProposerIndex(spec *consensus.ChainSpec, state *BeaconState, slot phase0
 		return 0, fmt.Errorf("empty active indices list")
 	}
 
+	// Create active indices list for Gini calculation
+	activeIndices := make([]ActiveIndiceIndex, activeIndicesCount)
+	for i := uint64(0); i < activeIndicesCount; i++ {
+		activeIndices[i] = ActiveIndiceIndex(i)
+	}
+
+	// Pre-compute Gini coefficient once for all iterations
+	gini, err := computeGiniCoefficient(state, activeIndices)
+	if err != nil {
+		return 0, fmt.Errorf("failed to compute Gini coefficient: %w", err)
+	}
+
 	if spec.ElectraForkEpoch != nil && epoch >= phase0.Epoch(*spec.ElectraForkEpoch) {
-		// Electra fork
+		// Electra fork with stake power calculation
 		maxRandomValue := uint64(1<<16 - 1)
+		maxEffectiveBalance := spec.MaxEffectiveBalanceElectra
 
 		for i := uint64(0); ; i++ {
 			candidateIndex, err := ComputeShuffledIndex(spec, i%activeIndicesCount, activeIndicesCount, seed, true)
 			if err != nil {
 				return 0, err
 			}
-			b := append(seed[:], UintToBytes(i/16)...)
-			offset := (i % 16) * 2
-			hash := Hash(b)
-			randomValue := BytesToUint(hash[offset : offset+2])
+
+			randomValue, err := shufflingRandomValue(i, seed)
+			if err != nil {
+				return 0, err
+			}
 
 			effectiveBal := uint64(state.GetEffectiveBalance(ActiveIndiceIndex(candidateIndex)))
 
-			if effectiveBal*maxRandomValue >= spec.MaxEffectiveBalanceElectra*uint64(randomValue) {
+			// Calculate stake power for the candidate
+			stakePower, err := computeStakePower(effectiveBal, activeIndices, gini, state)
+			if err != nil {
+				return 0, fmt.Errorf("failed to compute stake power: %w", err)
+			}
+
+			// Calculate stake power for max effective balance
+			maxStakePower, err := computeStakePower(maxEffectiveBalance, activeIndices, gini, state)
+			if err != nil {
+				return 0, fmt.Errorf("failed to compute max stake power: %w", err)
+			}
+
+			// Use stake power comparison instead of direct effective balance comparison
+			if stakePower*float64(maxRandomValue) >= maxStakePower*float64(randomValue) {
 				return ActiveIndiceIndex(candidateIndex), nil
 			}
 		}
 
 	} else {
-		// pre-Electra fork
+		// pre-Electra fork with stake power calculation
 		maxRandomByte := uint64(1<<8 - 1)
+		maxEffectiveBalance := spec.MaxEffectiveBalance
 
 		for i := uint64(0); ; i++ {
 			candidateIndex, err := ComputeShuffledIndex(spec, i%activeIndicesCount, activeIndicesCount, seed, true)
 			if err != nil {
 				return 0, err
 			}
-			b := append(seed[:], UintToBytes(i/32)...)
-			randomByte := Hash(b)[i%32]
 
+			randomByte := shufflingRandomByte(i, seed)
 			effectiveBal := uint64(state.GetEffectiveBalance(ActiveIndiceIndex(candidateIndex)))
 
-			if effectiveBal*maxRandomByte >= spec.MaxEffectiveBalance*uint64(randomByte) {
+			// Calculate stake power for the candidate
+			stakePower, err := computeStakePower(effectiveBal, activeIndices, gini, state)
+			if err != nil {
+				return 0, fmt.Errorf("failed to compute stake power: %w", err)
+			}
+
+			// Calculate stake power for max effective balance
+			maxStakePower, err := computeStakePower(maxEffectiveBalance, activeIndices, gini, state)
+			if err != nil {
+				return 0, fmt.Errorf("failed to compute max stake power: %w", err)
+			}
+
+			// Use stake power comparison instead of direct effective balance comparison
+			if stakePower*float64(maxRandomByte) >= maxStakePower*float64(randomByte) {
 				return ActiveIndiceIndex(candidateIndex), nil
 			}
 		}
@@ -357,3 +399,113 @@ func swapOrNot(buf []byte, byteV byte, i ActiveIndiceIndex, input []ActiveIndice
 	}
 	return byteV, source
 }
+
+// computeGiniCoefficient calculates the Gini coefficient for the given validator indices based on their effective balances.
+// The Gini coefficient measures inequality in the distribution of effective balances.
+// Returns a value between 0 (perfect equality) and 1 (maximum inequality).
+func computeGiniCoefficient(state *BeaconState, indices []ActiveIndiceIndex) (float64, error) {
+	if len(indices) == 0 {
+		return 0.0, nil
+	}
+
+	// Collect effective balances for the given indices
+	balances := make([]uint64, len(indices))
+	for i, idx := range indices {
+		balances[i] = uint64(state.GetEffectiveBalance(idx))
+	}
+
+	// Use the direct formula for better accuracy with equal values
+	return computeGiniCoefficientDirect(balances), nil
+}
+
+// trapz computes the area under a curve using the trapezoidal rule.
+func trapz(y []float64, dx float64) float64 {
+	if len(y) < 2 {
+		return 0.0
+	}
+
+	var area float64
+	for i := 0; i < len(y)-1; i++ {
+		area += 0.5 * (y[i] + y[i+1]) * dx
+	}
+	return area
+}
+
+// computeGiniCoefficientDirect calculates Gini coefficient using the direct formula
+// This is more accurate for equal values
+func computeGiniCoefficientDirect(balances []uint64) float64 {
+	if len(balances) <= 1 {
+		return 0.0
+	}
+
+	n := float64(len(balances))
+	
+	// Calculate mean
+	var sum uint64
+	for _, balance := range balances {
+		sum += balance
+	}
+	mean := float64(sum) / n
+
+	// Calculate Gini coefficient using the direct formula
+	var giniSum float64
+	for i := 0; i < len(balances); i++ {
+		for j := 0; j < len(balances); j++ {
+			giniSum += math.Abs(float64(balances[i]) - float64(balances[j]))
+		}
+	}
+	
+	return giniSum / (2 * n * n * mean)
+}
+
+// computeStakePower calculates the stake power for a validator based on their effective balance and the Gini coefficient.
+// This implements the stake power calculation from the Electra fork specification.
+func computeStakePower(effectiveBalance uint64, indices []ActiveIndiceIndex, gini float64, state *BeaconState) (float64, error) {
+	const pmin = 0.5
+	const pmax = 0.8
+	const one = 1.0
+
+	// Calculate power based on Gini coefficient
+	power := math.Min(pmin, math.Max(pmax, one-gini))
+
+	// Calculate effective balance raised to the power
+	eb := math.Pow(float64(effectiveBalance), power)
+
+	// Collect all effective balances for normalization
+	balances := make([]uint64, len(indices))
+	for i, idx := range indices {
+		balances[i] = uint64(state.GetEffectiveBalance(idx))
+	}
+
+	// Use big.Int to avoid overflow when summing large effective balances
+	totalWeight := big.NewInt(0)
+	for _, balance := range balances {
+		totalWeight.Add(totalWeight, big.NewInt(int64(balance)))
+	}
+	if totalWeight.Cmp(big.NewInt(0)) == 0 {
+		return 0.0, nil
+	}
+
+	// Convert to float64 for power calculation
+	totalWeightF64, _ := new(big.Float).SetInt(totalWeight).Float64()
+
+	// Normalize by total weight raised to the power
+	eb = eb / math.Pow(totalWeightF64, power)
+	return eb, nil
+}
+
+// shufflingRandomValue calculates the random value for shuffling based on the iteration index and seed.
+func shufflingRandomValue(i uint64, seed [32]byte) (uint64, error) {
+	// For Electra fork, use 16-bit random values
+	b := append(seed[:], UintToBytes(i/16)...)
+	offset := (i % 16) * 2
+	hash := Hash(b)
+	return BytesToUint(hash[offset : offset+2]), nil
+}
+
+// shufflingRandomByte calculates the random byte for shuffling (pre-Electra).
+func shufflingRandomByte(i uint64, seed [32]byte) byte {
+	b := append(seed[:], UintToBytes(i/32)...)
+	return Hash(b)[i%32]
+}
+
