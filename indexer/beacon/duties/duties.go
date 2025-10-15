@@ -232,9 +232,11 @@ func GetProposerIndex(spec *consensus.ChainSpec, state *BeaconState, slot phase0
 }
 
 func computeStakePower(value uint64, randomValue uint64) float64 {
-	sqBalance := float64(value)
-	sqBalance = math.Sqrt(sqBalance)
-	return sqBalance * float64(randomValue)
+	if value == 0 {
+		return 0.0
+	}
+	logBalance := math.Log(float64(value))
+	return logBalance * float64(randomValue)
 }
 
 func GetAttesterDuties(spec *consensus.ChainSpec, state *BeaconState, epoch phase0.Epoch) ([][][]ActiveIndiceIndex, error) {
