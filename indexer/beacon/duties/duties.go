@@ -253,7 +253,14 @@ func GetProposerIndex(spec *consensus.ChainSpec, state *BeaconState, slot phase0
 			}
 
 			// Use stake power comparison instead of direct effective balance comparison
-			if stakePower*float64(maxRandomByte) >= maxStakePower*float64(randomByte) {
+			// Apply epsilon tolerance to ignore tiny differences in floating-point comparison
+			const epsilon = 1e-12
+
+			lhs := stakePower * float64(maxRandomByte)
+			rhs := maxStakePower * float64(randomByte)
+			threshold := rhs - epsilon*math.Max(math.Abs(rhs), 1.0)
+
+			if lhs >= threshold {
 				return ActiveIndiceIndex(candidateIndex), nil
 			}
 		}
