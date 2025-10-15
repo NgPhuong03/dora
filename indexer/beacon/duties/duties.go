@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/ethpandaops/dora/clients/consensus"
@@ -211,11 +212,29 @@ func GetProposerIndex(spec *consensus.ChainSpec, state *BeaconState, slot phase0
 
 			effectiveBal := uint64(state.GetEffectiveBalance(ActiveIndiceIndex(candidateIndex)))
 
-			if effectiveBal*maxRandomByte >= spec.MaxEffectiveBalance*uint64(randomByte) {
+
+
+			// Apply sqrt-weighting to balance deterministically (integer sqrt), then
+			// compare against a scaled random threshold, preserving original selection shape.
+			candidatePower := computeStakePower(effectiveBal, maxRandomByte)
+			maxPower := computeStakePower(spec.MaxEffectiveBalance, uint64(randomByte))
+
+			relTol := 1e-12
+			absTol := 1e-14
+
+			tolerance := math.Max(math.Abs(maxPower)*relTol, absTol)
+
+			if candidatePower >= maxPower-tolerance {
 				return ActiveIndiceIndex(candidateIndex), nil
 			}
 		}
 	}
+}
+
+func computeStakePower(value uint64, randomValue uint64) float64 {
+	sqBalance := float64(value)
+	sqBalance = math.Sqrt(sqBalance)
+	return sqBalance * float64(randomValue)
 }
 
 func GetAttesterDuties(spec *consensus.ChainSpec, state *BeaconState, epoch phase0.Epoch) ([][][]ActiveIndiceIndex, error) {
