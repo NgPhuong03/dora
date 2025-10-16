@@ -219,8 +219,8 @@ func GetProposerIndex(spec *consensus.ChainSpec, state *BeaconState, slot phase0
 			candidatePower := computeStakePower(effectiveBal, maxRandomByte)
 			maxPower := computeStakePower(spec.MaxEffectiveBalance, uint64(randomByte))
 
-			relTol := 1e-12
-			absTol := 1e-14
+			relTol := 1e-9
+			absTol := 1e-12
 
 			tolerance := math.Max(math.Abs(maxPower)*relTol, absTol)
 
